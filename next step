@@ -1,0 +1,437 @@
+#%%
+"""
+Satellite-frame stacking and TLE residual measurement.
+
+For every frame in a pass:
+  1. Predict where the satellite is (TLE + light-time + rolling-shutter row timing,
+     ONE timing model used everywhere).
+  2. Cut out a window around that predicted pixel and sub-pixel shift it so the
+     prediction sits at the window centre.  (Stars drift; the satellite stays put.)
+Then, for groups of GROUP_SIZE consecutive frames (and for the whole pass):
+  3. Median-stack the windows, find the streak, take its centroid.
+  4. Residual = measured - predicted, in pixels, then converted to sky
+     (RA/Dec), and split into along-track / cross-track.
+
+Outputs (in <folder>/results/):
+  tle_residuals.csv   one row per group: time, predicted & measured RA/Dec, residuals
+  stacked_*.fits      satellite-frame stack per pass (cutout, NO WCS)
+  a diagnostic plot per pass
+
+Sign convention for the time offset:
+  dt_s = along_track_residual / pixel_speed.  If it is consistently +X, the satellite
+  is X seconds *ahead* of where the model puts it -> set TIME_OFFSET_S += X.
+"""
+import csv
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+
+import astropy.units as u
+import matplotlib.pyplot as plt
+import numpy as np
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
+from astropy.time import Time
+from astropy.wcs import WCS, FITSFixedWarning
+from astropy.wcs.utils import proj_plane_pixel_scales
+from scipy.ndimage import gaussian_filter, label, shift
+from skyfield.api import EarthSatellite, load, wgs84
+
+warnings.filterwarnings("ignore", category=FITSFixedWarning)
+warnings.filterwarnings("ignore", message=".*non-standard WCS keywords.*")
+warnings.filterwarnings("ignore", message="All-NaN slice encountered")
+
+# ----------------------------------------------------------------------------
+# CONFIGURATION
+# ----------------------------------------------------------------------------
+FOLDER = Path("/Users/joseph/Downloads/29486")
+
+TLE_NAME = "GPS BIIR-15 (PRN 31)"
+TLE_L1 = "1 29486U 06042A   26317.58191019  .00000056  00000-0  00000-0 0  9995"
+TLE_L2 = "2 29486  54.7250 145.4012 0109796  59.0551 313.3654  2.00563046147393"
+
+# Pass grouping
+MAX_POINTING_DRIFT_ARCMIN = 5.0
+MAX_TIME_GAP_S = 300.0
+
+# Timing model (used for EVERY prediction)
+SHUTTER_DELAY_S = 0.125      # set to 0.0 to see how much this matters
+TIME_OFFSET_S = 0.0          # extra clock offset you can tune (see docstring)
+LIGHT_TIME = True            # correct for ~70 ms light travel time
+
+# Cutouts / stacking
+CUTOUT_RADIUS_PX = 100       # half-width of the window around the predicted position
+EDGE_MARGIN_PX = 30          # skip frames whose predicted position is closer than this to the edge
+GROUP_SIZE = 5               # frames per sub-stack (1 = per-frame, but probably too faint)
+
+# Streak detection
+SMOOTH_SIGMA_PX = 1.5
+DETECT_SIGMA = 3.0
+MIN_PIXELS = 15
+MIN_LENGTH_FRAC = 0.4        # streak must be >= this * expected length (speed * exptime)
+ANGLE_TOL_DEG = 25.0         # streak must align with predicted motion to this tolerance
+GATE_PX = 60                 # max distance of streak centroid from predicted position
+
+C_KMS = 299792.458
+ts = load.timescale()
+SAT = EarthSatellite(TLE_L1, TLE_L2, TLE_NAME, ts)
+
+
+# ----------------------------------------------------------------------------
+# FRAME METADATA
+# ----------------------------------------------------------------------------
+@dataclass
+class Frame:
+    path: Path
+    t_start: Time
+    exptime: float
+    row_period: float     # seconds per row (ROWDELTA * binning)
+    wcs: WCS
+    w: int
+    h: int
+    observer: object
+    centre: SkyCoord
+
+
+def image_hdu(hdul):
+    return next(h for h in hdul if h.header.get("NAXIS", 0) == 2)
+
+
+def scan_folder(folder):
+    frames = []
+    for p in sorted(folder.glob("*.fit*")):
+        if not p.is_file() or p.name.startswith("stacked_"):
+            continue
+        try:
+            with fits.open(p) as hdul:
+                hdr = image_hdu(hdul).header.copy()
+            wcs = WCS(hdr)
+            if not wcs.has_celestial:
+                continue
+            w, h = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+            ra_c, dec_c = wcs.pixel_to_world_values(w / 2.0, h / 2.0)
+            observer = wgs84.latlon(
+                float(hdr.get("GPS-LAT", 52.376868)),
+                float(hdr.get("GPS-LON", -1.567202)),
+                elevation_m=float(hdr.get("SITEELEV", 94.0)),
+            )
+            frames.append(Frame(
+                path=p,
+                t_start=Time(hdr["DATE-OBS"], format="isot", scale="utc"),
+                exptime=float(hdr.get("EXPTIME", 0.5)),
+                row_period=float(hdr.get("ROWDELTA", 39.027)) * int(hdr.get("CAM-BIN", 3)) * 1e-6,
+                wcs=wcs, w=w, h=h, observer=observer,
+                centre=SkyCoord(ra=ra_c * u.deg, dec=dec_c * u.deg),
+            ))
+        except Exception as exc:
+            print(f"  skipping {p.name}: {exc}")
+    frames.sort(key=lambda f: f.t_start)
+    return frames
+
+
+def split_into_passes(frames):
+    passes, current = [], []
+    for f in frames:
+        if current:
+            prev = current[-1]
+            sep = prev.centre.separation(f.centre).arcminute
+            dt = (f.t_start - prev.t_start).sec
+            if sep > MAX_POINTING_DRIFT_ARCMIN or dt > MAX_TIME_GAP_S:
+                passes.append(current)
+                current = []
+        current.append(f)
+    if current:
+        passes.append(current)
+    return passes
+
+
+# ----------------------------------------------------------------------------
+# SATELLITE PREDICTION (single timing model)
+# ----------------------------------------------------------------------------
+def frame_time(f, row):
+    """Mid-exposure time of pixel row `row` (row 0 read first)."""
+    row = float(np.clip(row, 0, f.h))
+    return f.t_start + (SHUTTER_DELAY_S + 0.5 * f.exptime + TIME_OFFSET_S
+                        + row * f.row_period) * u.s
+
+
+def sat_radec(observer, t_astropy):
+    """Topocentric RA/Dec (deg, GCRS) of the satellite, with light-time correction.
+
+    Stellar aberration is deliberately not applied: the plate solution is fitted to
+    catalogue stars, so aberration is absorbed into the WCS and applies equally to
+    the satellite over a small field.
+    """
+    t = ts.from_astropy(t_astropy)
+    obs_km = observer.at(t).position.km
+    t_emit = t
+    for _ in range(3):
+        d = SAT.at(t_emit).position.km - obs_km
+        rng = np.linalg.norm(d)
+        if not LIGHT_TIME:
+            break
+        t_emit = ts.tt_jd(t.tt - rng / C_KMS / 86400.0)
+    ra = np.degrees(np.arctan2(d[1], d[0])) % 360.0
+    dec = np.degrees(np.arcsin(d[2] / rng))
+    return ra, dec
+
+
+def predict_pixel(f):
+    """Pixel of the satellite in this frame, iterating the row-dependent time."""
+    row = f.h / 2.0
+    for _ in range(3):
+        t = frame_time(f, row)
+        ra, dec = sat_radec(f.observer, t)
+        x, y = f.wcs.world_to_pixel_values(ra, dec)
+        row = float(y)
+    return float(x), float(y), t, ra, dec
+
+
+def pixel_velocity(entry):
+    """Predicted satellite motion in pixels/second (vx, vy, speed) at this frame."""
+    f, t0 = entry["frame"], entry["t"]
+    pts = []
+    for s in (-0.5, 0.5):
+        ra, dec = sat_radec(f.observer, t0 + s * u.s)
+        pts.append(f.wcs.world_to_pixel_values(ra, dec))
+    vx = float(pts[1][0] - pts[0][0])
+    vy = float(pts[1][1] - pts[0][1])
+    return vx, vy, float(np.hypot(vx, vy))
+
+
+# ----------------------------------------------------------------------------
+# CUTOUT + STREAK MEASUREMENT
+# ----------------------------------------------------------------------------
+def extract_cutout(data, cx, cy, radius):
+    """(2r+1)^2 window with the sub-pixel position (cx, cy) moved to index (r, r)."""
+    pad = 2
+    half = radius + pad
+    ix, iy = int(round(cx)), int(round(cy))
+    out = np.full((2 * half + 1, 2 * half + 1), np.nan, np.float32)
+    y0, y1, x0, x1 = iy - half, iy + half + 1, ix - half, ix + half + 1
+    sy0, sy1 = max(y0, 0), min(y1, data.shape[0])
+    sx0, sx1 = max(x0, 0), min(x1, data.shape[1])
+    if sy1 <= sy0 or sx1 <= sx0:
+        return None
+    out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = data[sy0:sy1, sx0:sx1]
+    out = shift(out, (iy - cy, ix - cx), order=1, mode="constant", cval=np.nan)
+    return out[pad:-pad, pad:-pad]
+
+
+def measure_streak(img, expected_len, motion_angle_deg):
+    """Find the streak that is elongated, aligned with the predicted motion and near
+    the centre.  Returns flux-weighted centroid (x, y) in cutout pixels, or None."""
+    finite = np.isfinite(img)
+    if finite.sum() < 100:
+        return None
+    clean = np.where(finite, img, 0.0)
+
+    raw = img[finite]
+    raw_std = 1.4826 * np.median(np.abs(raw - np.median(raw)))
+    sm = gaussian_filter(clean, SMOOTH_SIGMA_PX)
+    smv = sm[finite]
+    sm_med = np.median(smv)
+    sm_std = 1.4826 * np.median(np.abs(smv - sm_med))
+    if sm_std <= 0 or raw_std <= 0:
+        return None
+
+    labels, n = label(sm > sm_med + DETECT_SIGMA * sm_std, structure=np.ones((3, 3)))
+    centre = (img.shape[1] - 1) / 2.0
+    best = None
+    for i in range(1, n + 1):
+        ys, xs = np.nonzero(labels == i)
+        if ys.size < MIN_PIXELS:
+            continue
+        evals, evecs = np.linalg.eigh(np.cov(np.vstack([xs, ys])))
+        length = np.sqrt(12.0 * max(evals[1], 0.0))      # length of a uniform line
+        if length < MIN_LENGTH_FRAC * expected_len:
+            continue
+        ang = np.degrees(np.arctan2(evecs[1, 1], evecs[0, 1]))
+        if abs((ang - motion_angle_deg + 90.0) % 180.0 - 90.0) > ANGLE_TOL_DEG:
+            continue
+        wgt = np.clip(img[ys, xs], 0, None)
+        flux = wgt.sum()
+        if flux <= 0:
+            continue
+        xc, yc = (xs * wgt).sum() / flux, (ys * wgt).sum() / flux
+        if np.hypot(xc - centre, yc - centre) > GATE_PX:
+            continue
+        cand = dict(x=xc, y=yc, flux=flux, length=length,
+                    snr=flux / (raw_std * np.sqrt(ys.size)))
+        if best is None or cand["flux"] > best["flux"]:
+            best = cand
+    return best
+
+
+def residuals_for(stack, mid, R):
+    """Measure a stack and convert the pixel residual into sky / along / cross."""
+    vx, vy, speed = pixel_velocity(mid)
+    f = mid["frame"]
+    m = measure_streak(stack, speed * f.exptime, np.degrees(np.arctan2(vy, vx)))
+    if m is None:
+        return None
+    dx, dy = m["x"] - R, m["y"] - R
+
+    # Translation-only shifts => same pixel residual in the mid frame's own coordinates
+    ra_m, dec_m = f.wcs.pixel_to_world_values(mid["px"] + dx, mid["py"] + dy)
+    pred = SkyCoord(mid["ra"] * u.deg, mid["dec"] * u.deg)
+    meas = SkyCoord(float(ra_m) * u.deg, float(dec_m) * u.deg)
+    dlon, dlat = pred.spherical_offsets_to(meas)
+
+    scale = float(np.mean(proj_plane_pixel_scales(f.wcs))) * 3600.0     # arcsec/px
+    ux, uy = vx / speed, vy / speed
+    along_px = dx * ux + dy * uy
+    cross_px = -dx * uy + dy * ux
+    return dict(
+        dx_px=dx, dy_px=dy, total_px=np.hypot(dx, dy),
+        dRA_cosdec_arcsec=dlon.arcsec, dDec_arcsec=dlat.arcsec,
+        along_arcsec=along_px * scale, cross_arcsec=cross_px * scale,
+        dt_s=along_px / speed, ra_meas=float(ra_m), dec_meas=float(dec_m),
+        snr=m["snr"], length_px=m["length"], expected_len_px=speed * f.exptime,
+        scale_arcsec_px=scale, x=m["x"], y=m["y"],
+    )
+
+
+def robust(v):
+    v = np.asarray(v, float)
+    med = np.median(v)
+    return med, 1.4826 * np.median(np.abs(v - med))
+
+
+# ----------------------------------------------------------------------------
+# PASS PROCESSING
+# ----------------------------------------------------------------------------
+def process_pass(idx, frames, out_dir):
+    R = CUTOUT_RADIUS_PX
+    print(f"=== PASS {idx} ({len(frames)} frames, {frames[0].t_start.isot}) ===")
+
+    entries = []
+    for f in frames:
+        px, py, t, ra, dec = predict_pixel(f)
+        inside = (EDGE_MARGIN_PX <= px < f.w - EDGE_MARGIN_PX
+                  and EDGE_MARGIN_PX <= py < f.h - EDGE_MARGIN_PX)
+        if not inside:
+            continue
+        with fits.open(f.path) as hdul:
+            data = image_hdu(hdul).data.astype(np.float32)
+        cut = extract_cutout(data, px, py, R)
+        if cut is None:
+            continue
+        entries.append(dict(frame=f, t=t, px=px, py=py, ra=ra, dec=dec,
+                            cut=cut - np.nanmedian(cut)))
+
+    print(f"  predicted position inside the image in {len(entries)}/{len(frames)} frames")
+    if len(entries) < 2:
+        print("  not enough frames, skipping\n")
+        return []
+
+    # ---- whole-pass stack (for detection / visual check) ----
+    stack_all = np.nanmedian(np.stack([e["cut"] for e in entries]), axis=0)
+    mid_all = entries[len(entries) // 2]
+    res_all = residuals_for(stack_all, mid_all, R)
+    if res_all:
+        print(f"  PASS STACK: dx={res_all['dx_px']:+.2f} px, dy={res_all['dy_px']:+.2f} px | "
+              f"along={res_all['along_arcsec']:+.2f}\", cross={res_all['cross_arcsec']:+.2f}\" | "
+              f"S/N={res_all['snr']:.1f}, length={res_all['length_px']:.1f}px "
+              f"(expected {res_all['expected_len_px']:.1f})")
+    else:
+        print("  PASS STACK: no streak found (aligned with motion, within gate)")
+
+    hdr = fits.Header()
+    hdr["PASS"] = idx
+    hdr["NFRAMES"] = len(entries)
+    hdr["COMMENT"] = "Satellite-frame stack; predicted position at pixel (R,R). No WCS."
+    fits.writeto(out_dir / f"stacked_pass{idx}_{frames[0].t_start.strftime('%Y%m%d_%H%M%S')}.fits",
+                 stack_all.astype(np.float32), hdr, overwrite=True)
+
+    # ---- sub-stacks over groups of consecutive frames ----
+    rows = []
+    min_n = max(1, GROUP_SIZE // 2)
+    groups = [entries[i:i + GROUP_SIZE] for i in range(0, len(entries), GROUP_SIZE)]
+    groups = [g for g in groups if len(g) >= min_n]
+    for g in groups:
+        stack = np.nanmedian(np.stack([e["cut"] for e in g]), axis=0) if len(g) > 1 else g[0]["cut"]
+        mid = g[len(g) // 2]
+        r = residuals_for(stack, mid, R)
+        if r is None:
+            continue
+        r.update(dict(
+            pass_idx=idx, n_frames=len(g), t_utc=mid["t"].isot,
+            ra_pred=mid["ra"], dec_pred=mid["dec"],
+            t_rel_s=(mid["t"] - entries[0]["t"]).sec,
+        ))
+        rows.append(r)
+
+    print(f"  groups with a detection: {len(rows)}/{len(groups)} (GROUP_SIZE={GROUP_SIZE})")
+    if rows:
+        for key, label_ in (("along_arcsec", "along-track [\"]"),
+                            ("cross_arcsec", "cross-track [\"]"),
+                            ("dt_s", "implied time offset [s]")):
+            med, sd = robust([r[key] for r in rows])
+            print(f"    {label_:<26} median {med:+8.3f}   scatter {sd:7.3f}")
+    print()
+
+    plot_pass(idx, stack_all, res_all, rows, R, out_dir)
+    return rows
+
+
+def plot_pass(idx, stack, res, rows, R, out_dir, zoom=50):
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))
+    crop = stack[R - zoom:R + zoom + 1, R - zoom:R + zoom + 1]
+    med, sd = np.nanmedian(crop), np.nanstd(crop)
+    ax1.imshow(crop, origin="lower", cmap="gray", vmin=med - 2 * sd, vmax=med + 8 * sd)
+    ax1.axhline(zoom, color="cyan", ls="--", lw=0.8)
+    ax1.axvline(zoom, color="cyan", ls="--", lw=0.8, label="TLE prediction")
+    if res:
+        ax1.plot(res["x"] - (R - zoom), res["y"] - (R - zoom), "r+", ms=14, mew=1.5,
+                 label="measured centroid")
+    ax1.legend(loc="upper right", fontsize=8)
+    ax1.set_title(f"Pass {idx}: satellite-frame stack")
+
+    if rows:
+        t = [r["t_rel_s"] for r in rows]
+        ax2.plot(t, [r["along_arcsec"] for r in rows], "o-", label="along-track")
+        ax2.plot(t, [r["cross_arcsec"] for r in rows], "s-", label="cross-track")
+        ax2.axhline(0, color="k", lw=0.5)
+        ax2.legend()
+    ax2.set_xlabel("time since first used frame [s]")
+    ax2.set_ylabel("measured - predicted [arcsec]")
+    ax2.set_title("Residuals per group")
+    fig.tight_layout()
+    fig.savefig(out_dir / f"diagnostic_pass{idx}.png", dpi=130)
+    plt.show()
+
+
+# ----------------------------------------------------------------------------
+# MAIN
+# ----------------------------------------------------------------------------
+def main():
+    out_dir = FOLDER / "results"
+    out_dir.mkdir(exist_ok=True)
+    print(f"Target: {SAT.name} (NORAD {SAT.model.satnum})")
+    print(f"Timing: shutter delay {SHUTTER_DELAY_S}s, time offset {TIME_OFFSET_S}s, "
+          f"light-time {'on' if LIGHT_TIME else 'off'}")
+
+    frames = scan_folder(FOLDER)
+    passes = split_into_passes(frames)
+    print(f"{len(frames)} frames -> {len(passes)} passes\n")
+
+    all_rows = []
+    for i, p in enumerate(passes, 1):
+        all_rows += process_pass(i, p, out_dir)
+
+    if all_rows:
+        csv_path = out_dir / "tle_residuals.csv"
+        cols = ["pass_idx", "t_utc", "t_rel_s", "n_frames", "ra_pred", "dec_pred",
+                "ra_meas", "dec_meas", "dx_px", "dy_px", "dRA_cosdec_arcsec", "dDec_arcsec",
+                "along_arcsec", "cross_arcsec", "dt_s", "snr", "length_px",
+                "expected_len_px", "scale_arcsec_px"]
+        with open(csv_path, "w", newline="") as fh:
+            wr = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+            wr.writeheader()
+            wr.writerows(all_rows)
+        print(f"Wrote {len(all_rows)} measurements -> {csv_path}")
+
+
+if __name__ == "__main__":
+    main()
